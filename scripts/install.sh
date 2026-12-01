@@ -75,7 +75,7 @@ MIN_FREE_MB="${AISPM_MIN_FREE_DISK_MB:-2048}"
 LAUNCHD_BOOTOUT_WAIT=35
 
 platform_url=""; token=""; token_file=""; version=""; channel=""; no_start=0; uninstall=0
-manifest_url=""; install_dir=""; re_enroll=0; force=0
+manifest_url=""; install_dir=""; re_enroll=0; force=0; sensor=0
 
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n==> %s\n' "$*"; }
@@ -107,6 +107,12 @@ Usage: install.sh [options]
                        BINARY's hash, and an agent started before it runs its whole session
                        degraded — polling instead of EndpointSecurity, unable to read another
                        user's command line. Either way this prints the command that starts it.
+  --sensor             (macOS) also deposit the agent's LINUX binary of the same release under
+                       sensor/linux_<arch>/, so the Docker Desktop sensor — the agent running inside
+                       Docker Desktop's VM to see the containers — starts without reaching the release
+                       host. Whether it RUNS is the platform's published capture policy (or
+                       containers.sensor in agent.yaml); without this the agent fetches the binary
+                       from the release when it needs it.
   --uninstall          stop the agent cleanly, remove its service and delete the install
                        directory. Needs no token and no --platform-url. Revoke the agent's key in
                        the console afterwards: the files are gone, the credential was valid.
@@ -130,6 +136,7 @@ while [ $# -gt 0 ]; do
 	--force)        force=1; shift ;;
 	--no-start)     no_start=1; shift ;;
 	--uninstall)    uninstall=1; shift ;;
+	--sensor)       sensor=1; shift ;;
 	-h|--help)      usage; exit $EX_OK ;;
 	*)              usage >&2; die $EX_USAGE "unknown option: $1" ;;
 	esac
@@ -152,6 +159,13 @@ if [ "$uninstall" -eq 1 ]; then
 
 	step "Stopping the agent"
 	stopped=0
+	# The Docker Desktop sensor: a container and an image the agent left in the VM. Removed by the
+	# agent's own binary while it still exists, best effort — Docker Desktop not running means a
+	# 16 MB image stays behind and nothing else (the sensor stops within a minute of its agent).
+	if [ "$os" = "darwin" ] && [ -x "$install_dir/$AGENT_BIN" ]; then
+		step "Removing the Docker Desktop sensor, if any"
+		"$install_dir/$AGENT_BIN" -sensor-cleanup -config "$install_dir/config" || warn "the sensor cleanup did not finish; a sensor image may remain in Docker Desktop"
+	fi
 	if [ "$os" = "darwin" ] && [ -f "$LAUNCHD_DIR/$LAUNCHD_LABEL.plist" ]; then
 		# bootout sends SIGTERM and waits; it is the same clean path an operator would use.
 		if launchctl bootout "system/$LAUNCHD_LABEL" 2>/dev/null; then
@@ -552,6 +566,32 @@ verify "$tmp/$AGENT_BIN" "$bin_sha" "the agent binary"
 chmod 0755 "$tmp/$AGENT_BIN"
 mv -f "$tmp/$AGENT_BIN" "$install_dir/$AGENT_BIN"
 say "  installed $install_dir/$AGENT_BIN (sha256 verified)"
+
+if [ "$sensor" = 1 ]; then
+	# The sensor IS the linux artifact of this same release; the agent imports it into Docker
+	# Desktop's VM as an image and starts it there. Deposited beside the binary with its digest, so
+	# an air-gapped host never has to reach the release for it (sensorbinary.go, source 3).
+	if [ "$os" != "darwin" ]; then
+		warn "--sensor applies to macOS only (a Linux host sees its containers directly); ignored"
+	else
+		sensor_artifact=$(json_object "$manifest" "linux/$arch")
+		if [ -z "$sensor_artifact" ]; then
+			warn "release $version publishes no linux/$arch binary; the Docker Desktop sensor cannot be deposited (the agent will try the release when it needs it)"
+		else
+			step "Depositing the Docker Desktop sensor binary (linux/$arch)"
+			sensor_url=$(json_string "{$sensor_artifact}" url); sensor_sha=$(json_string "{$sensor_artifact}" sha256)
+			[ -n "$sensor_url" ] && [ -n "$sensor_sha" ] || die $EX_FAIL "the manifest entry for linux/$arch is missing its url or sha256"
+			sensor_dir="$install_dir/sensor/linux_$arch"
+			mkdir -p "$sensor_dir"
+			curl -fsSL --speed-limit 10240 --speed-time 60 --max-time 1800 -o "$tmp/aispm-agent-linux" "$sensor_url" || die $EX_DOWNLOAD "cannot download the sensor binary from $sensor_url"
+			verify "$tmp/aispm-agent-linux" "$sensor_sha" "the sensor (linux) binary"
+			chmod 0755 "$tmp/aispm-agent-linux"
+			mv -f "$tmp/aispm-agent-linux" "$sensor_dir/aispm-agent"
+			printf '%s\n' "$sensor_sha" > "$sensor_dir/aispm-agent.sha256"
+			say "  deposited $sensor_dir/aispm-agent (sha256 verified)"
+		fi
+	fi
+fi
 
 # The catalogues in effect are retained BEFORE they are overwritten, and the ordering is the whole
 # point: the loop below rewrites every *.default.yaml in place, so after it runs the catalogue this

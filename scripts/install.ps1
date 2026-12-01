@@ -54,7 +54,13 @@
   logs\install-preflight.log, because the one outcome that must never happen is a host left in a
   state nobody can explain later.
 
+  -Sensor also deposits the agent's LINUX binary of the same release under sensor\linux_<arch>\, so the
+    Docker Desktop sensor (the agent running inside Docker Desktop's VM to see the containers) can be
+    started without reaching the release host — an air-gapped machine. Whether it RUNS is the
+    platform's published capture policy (or containers.sensor in agent.yaml); without -Sensor the
+    agent fetches the binary from the release when it needs it.
   -Uninstall stops the agent gracefully and deletes the install directory, removing the service first
+    (and removes the Docker Desktop sensor container and image when Docker Desktop is running)
   if there is one. It needs no token and no -PlatformUrl. Revoke the agent's key in the console
   afterwards: the files are gone, the credential it held was still valid.
 
@@ -86,7 +92,8 @@ param(
 	# invocation that carries it die on "A parameter cannot be found" — which is exactly how a stale
 	# vendored copy of this script broke `install.cmd -Service` in the field once already.
 	[switch]$Service,
-	[switch]$NoService
+	[switch]$NoService,
+	[switch]$Sensor
 )
 
 Set-StrictMode -Version Latest
@@ -253,6 +260,16 @@ if ($Uninstall) {
 	# The service first, if there is one: it owns the process, so stopping the process without
 	# removing the service would simply have it started again by the recovery action.
 	Unregister-AgentService
+
+	# The Docker Desktop sensor: a container and an image the agent left in the VM. Removed by the
+	# agent's own binary while it still exists, best effort — Docker Desktop not running means a
+	# 16 MB image stays behind and nothing else (the sensor stops within a minute of its agent).
+	$cleanupBin = Join-Path $InstallDir $AgentBin
+	if (Test-Path -LiteralPath $cleanupBin) {
+		Step "Removing the Docker Desktop sensor, if any"
+		& $cleanupBin -sensor-cleanup -config (Join-Path $InstallDir 'config') 2>&1 | ForEach-Object { Say $_ }
+		if ($LASTEXITCODE -ne 0) { Warn "the sensor cleanup did not finish (see above); a sensor image may remain in Docker Desktop" }
+	}
 
 	# Then any agent running from THIS install outside the service: matched by the executable it
 	# runs from, not by its name.
@@ -652,6 +669,26 @@ try {
 	Get-Verified $artifact.url $artifact.sha256 $binTmp "the agent binary"
 	Move-Item -Force -LiteralPath $binTmp -Destination (Join-Path $InstallDir $AgentBin)
 	Say "installed $InstallDir\$AgentBin (sha256 verified)"
+
+	if ($Sensor) {
+		# The sensor IS the linux artifact of this same release; the agent imports it into Docker
+		# Desktop's VM as an image and starts it there. Deposited beside the exe with its digest, so an
+		# air-gapped host never has to reach the release for it (sensorbinary.go, source 3).
+		$linuxKey = "linux/$arch"
+		if (-not $manifest.artifacts.PSObject.Properties[$linuxKey]) {
+			Warn "release $Version publishes no $linuxKey binary; the Docker Desktop sensor cannot be deposited (the agent will try the release when it needs it)"
+		} else {
+			Step "Depositing the Docker Desktop sensor binary ($linuxKey)"
+			$sensorArt = $manifest.artifacts.$linuxKey
+			$sensorDir = Join-Path $InstallDir ("sensor\linux_" + $arch)
+			New-Item -ItemType Directory -Force -Path $sensorDir | Out-Null
+			$sensorTmp = Join-Path $tmp 'aispm-agent-linux'
+			Get-Verified $sensorArt.url $sensorArt.sha256 $sensorTmp "the sensor (linux) binary"
+			Move-Item -Force -LiteralPath $sensorTmp -Destination (Join-Path $sensorDir 'aispm-agent')
+			Set-Content -LiteralPath (Join-Path $sensorDir 'aispm-agent.sha256') -Value $sensorArt.sha256 -NoNewline
+			Say "deposited $sensorDir\aispm-agent (sha256 verified)"
+		}
+	}
 
 	# The graceful stop belongs on the host: the closing instructions name it, and a hard kill is not
 	# an acceptable substitute — it skips the pending-transaction flush AND can make Frida revert
