@@ -367,6 +367,16 @@ if (Test-Path -LiteralPath $confPath) {
 	if (-not $Channel     -and $conf.ContainsKey('channel'))     { $Channel = $conf['channel'] }
 	if (-not $Version     -and $conf.ContainsKey('agentVersion')) { $Version = $conf['agentVersion'] }
 	if (-not $ManifestUrl -and $conf.ContainsKey('manifestUrl')) { $ManifestUrl = $conf['manifestUrl'] }
+	# sensor=true is the package's -Sensor: a double-clicked install.cmd passes no argument, so the
+	# zip can only ask for the sensor binary here. -Sensor on the command line wins; an empty or
+	# absent key means no. Any other value is named, not guessed.
+	if (-not $Sensor -and $conf.ContainsKey('sensor')) {
+		switch ($conf['sensor'].ToLowerInvariant()) {
+			'true'  { $Sensor = [switch]$true }
+			'false' { }
+			default { Warn "installer.conf: sensor='$($conf['sensor'])' is neither true nor false; the sensor binary is NOT deposited" }
+		}
+	}
 }
 $packagedToken = Join-Path $here 'bootstrap.token'
 if (-not $Token -and -not $TokenFile -and (Test-Path -LiteralPath $packagedToken)) { $TokenFile = $packagedToken }

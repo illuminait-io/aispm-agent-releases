@@ -112,7 +112,8 @@ Usage: install.sh [options]
                        Docker Desktop's VM to see the containers — starts without reaching the release
                        host. Whether it RUNS is the platform's published capture policy (or
                        containers.sensor in agent.yaml); without this the agent fetches the binary
-                       from the release when it needs it.
+                       from the release when it needs it. Accepted on Linux, where there is
+                       nothing to deposit (the agent sees the host's containers directly).
   --uninstall          stop the agent cleanly, remove its service and delete the install
                        directory. Needs no token and no --platform-url. Revoke the agent's key in
                        the console afterwards: the files are gone, the credential was valid.
@@ -270,6 +271,16 @@ if [ -f "$HERE/installer.conf" ]; then
 	[ -n "$channel" ]      || channel=$(conf_get channel)
 	[ -n "$version" ]      || version=$(conf_get agentVersion)
 	[ -n "$manifest_url" ] || manifest_url=$(conf_get manifestUrl)
+	# sensor=true is the package's --sensor (macOS; nothing to deposit on Linux). --sensor on the
+	# command line wins; an empty or absent key means no. Any other value is named, not guessed.
+	if [ "$sensor" = 0 ]; then
+		conf_sensor=$(conf_get sensor | tr '[:upper:]' '[:lower:]')
+		case "$conf_sensor" in
+		true) sensor=1 ;;
+		false|"") ;;
+		*) warn "installer.conf: sensor='$conf_sensor' is neither true nor false; the sensor binary is NOT deposited" ;;
+		esac
+	fi
 fi
 if [ -z "$token" ] && [ -z "$token_file" ] && [ -f "$HERE/bootstrap.token" ]; then
 	token_file="$HERE/bootstrap.token"
@@ -571,8 +582,10 @@ if [ "$sensor" = 1 ]; then
 	# The sensor IS the linux artifact of this same release; the agent imports it into Docker
 	# Desktop's VM as an image and starts it there. Deposited beside the binary with its digest, so
 	# an air-gapped host never has to reach the release for it (sensorbinary.go, source 3).
+	# On Linux the flag is NORMAL, not a mistake: the platform's one-line command is shared by Linux
+	# and macOS and always carries it, so a warning here would fire on every Linux install.
 	if [ "$os" != "darwin" ]; then
-		warn "--sensor applies to macOS only (a Linux host sees its containers directly); ignored"
+		say "  --sensor: nothing to deposit on Linux (the agent sees this host's containers directly)"
 	else
 		sensor_artifact=$(json_object "$manifest" "linux/$arch")
 		if [ -z "$sensor_artifact" ]; then
