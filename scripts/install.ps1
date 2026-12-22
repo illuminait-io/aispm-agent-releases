@@ -485,16 +485,24 @@ function Fetch-Json { param([string]$url)
 			# NAME WHAT ARRIVED. `ConvertFrom-Json` reports the first word it choked on and nothing
 			# else: a whole HTML page became "Invalid JSON primitive: You.", which sent somebody
 			# looking for a platform fault when the body was a tunnel's browser warning. The content
-			# type and the opening of the body say in one line whose page this is.
+			# type and the opening of the body say in one line whose page this is. Said on EVERY
+			# failure, the parse included: text/plain and octet-stream pass the type check, so a
+			# non-JSON body behind them would otherwise fail on ConvertFrom-Json's word alone.
 			$ctype = ''
 			try { $ctype = [string]$resp.Headers['Content-Type'] } catch { }
-			if ($ctype -and $ctype -notmatch 'json') {
-				$opening = ($content -replace '\s+', ' ').Trim()
-				if ($opening.Length -gt 160) { $opening = $opening.Substring(0, 160) + '...' }
-				throw "expected JSON, the server sent $ctype -- $opening"
+			$opening = ([string]$content -replace '\s+', ' ').Trim()
+			if ($opening.Length -gt 160) { $opening = $opening.Substring(0, 160) + '...' }
+			if (-not $opening) { $opening = '(empty body)' }
+			$arrived = if ($ctype) { "the server sent $ctype -- $opening" } else { "the server sent no Content-Type -- $opening" }
+			# GitHub serves the raw channel as text/plain and release assets as
+			# application/octet-stream. Both still have to parse as JSON below.
+			$mediaType = ($ctype -split ';', 2)[0].Trim()
+			if ($ctype -and $mediaType -notin @('application/octet-stream', 'text/plain') -and $mediaType -notmatch '[/+]json$') {
+				throw "expected JSON, $arrived"
 			}
-			$parsed = $content | ConvertFrom-Json
-			if (-not $parsed) { throw "empty or unparseable JSON" }
+			try { $parsed = $content | ConvertFrom-Json }
+			catch { throw "not JSON, $arrived -- parser: $($_.Exception.Message)" }
+			if (-not $parsed) { throw "empty or unparseable JSON, $arrived" }
 			return $parsed
 		} catch {
 			$lastErr = $_.Exception.Message
